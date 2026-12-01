@@ -62,7 +62,7 @@ handling; gallery-dl and yt-dlp are also upgraded at startup. The default
 tool cache lives in `/config/.cache` (override with `XDG_CACHE_HOME`). A custom
 `cache.file` setting in `gallery-dl.conf` still takes precedence.
 
-Hotleak downloads sleep before each media extraction/download (5–15 seconds
+Hotleak downloads sleep before each media extraction/download (15–45 seconds
 by default; `ARTILLERY_STREAM_VIDEO_SLEEP` sets the minimum, 0 disables it).
 Failed yt-dlp extraction is attempted once per video per run rather than
 immediately retried, so later images can still be processed. Failed videos
@@ -71,6 +71,13 @@ After a Hotleak video returns HTTP 429, Artillery skips all remaining Hotleak
 videos in that run (including other creators in the same URL list), while
 continuing images. Skipped videos are not marked downloaded or archived.
 The video skip resets automatically for each new task or one-time run.
+
+If Artillery shares a Gluetun VPN container's network (`--net=container:gluetun`),
+you can enable automatic IP rotation in **Config → VPN (Gluetun)** (or via
+`GLUETUN_AUTO_RECONNECT=1`, `GLUETUN_URL=http://127.0.0.1:8000`, and optional
+`GLUETUN_API_KEY`). After a Hotleak run hits HTTP 429 and any other in-flight
+tasks finish, Artillery calls Gluetun's HTTP control server (`PUT /v1/vpn/status`)
+to reconnect the VPN tunnel and obtain a fresh public IP before queued/next runs start.
 
 Local regression checks: install `requirements.txt`, then run
 `python -m unittest discover -s tests -v`. These checks do not contact sites

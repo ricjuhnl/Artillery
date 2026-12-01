@@ -16,6 +16,10 @@
             type="button" role="tab" aria-controls="tabScheduler" aria-selected="false">Task Scheduler</button>
     </li>
     <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-btn-vpn" data-bs-toggle="tab" data-bs-target="#tabVpn"
+            type="button" role="tab" aria-controls="tabVpn" aria-selected="false">VPN (Gluetun)</button>
+    </li>
+    <li class="nav-item" role="presentation">
         <button class="nav-link" id="tab-btn-backup" data-bs-toggle="tab" data-bs-target="#tabBackup"
             type="button" role="tab" aria-controls="tabBackup" aria-selected="false">Backup &amp; Restore</button>
     </li>
@@ -220,6 +224,83 @@
                                 </div>
                             </div>
                         </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ══════════════════════ VPN (Gluetun) ══════════════════════ -->
+    <div class="tab-pane fade" id="tabVpn" role="tabpanel" aria-labelledby="tab-btn-vpn">
+        <div class="row">
+            <div class="col-12">
+                <div class="card shadow-sm border-secondary">
+                    <div class="card-body">
+                        <h2 class="card-title mb-3" id="vpnHeading">VPN Auto-Reconnect (Gluetun)</h2>
+
+                        <p class="text-muted small mb-3">
+                            When a <code>hotleak.vip</code> run hits HTTP 429, Artillery waits for any other
+                            in-flight tasks to finish, restarts the Gluetun VPN tunnel via its HTTP control
+                            server to obtain a fresh IP, and then lets queued/next runs proceed.
+                        </p>
+
+                        <form method="post" action="{{ url_for('config_page') }}#tabVpn" aria-labelledby="vpnHeading" style="max-width:520px;">
+                            <input type="hidden" name="action" value="gluetun_settings">
+
+                            <div class="form-check mb-3">
+                                <input class="form-check-input" type="checkbox" id="gluetunEnabled"
+                                    name="gluetun_enabled" value="1" {% if gluetun_enabled %}checked{% endif %}>
+                                <label class="form-check-label" for="gluetunEnabled">
+                                    Automatically reconnect Gluetun after a Hotleak HTTP 429 run
+                                </label>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label small mb-1" for="gluetunUrl">Gluetun control server URL</label>
+                                <input type="url" class="form-control form-control-sm" id="gluetunUrl"
+                                    name="gluetun_url" value="{{ gluetun_url }}"
+                                    required autocomplete="url" autocorrect="off" autocapitalize="none"
+                                    spellcheck="false" aria-describedby="gluetunUrlHelp">
+                                <div id="gluetunUrlHelp" class="form-text">
+                                    Use <code>http://127.0.0.1:8000</code> when Artillery shares Gluetun's Docker network
+                                    (<code>--net=container:gluetun</code>). Can also be set via <code>GLUETUN_URL</code>.
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label small mb-1" for="gluetunApiKey">API Key (optional)</label>
+                                <input type="password" class="form-control form-control-sm" id="gluetunApiKey"
+                                    name="gluetun_api_key" value=""
+                                    autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+                                    placeholder="{% if gluetun_has_api_key %}Saved (leave blank to keep){% else %}Leave blank if auth is disabled{% endif %}"
+                                    aria-describedby="gluetunKeyHelp">
+                                <div id="gluetunKeyHelp" class="form-text">
+                                    Sent as <code>X-API-Key</code> if configured on Gluetun's HTTP control server
+                                    (or via <code>GLUETUN_API_KEY</code>).
+                                </div>
+                                {% if gluetun_has_api_key %}
+                                <div class="form-check mt-2">
+                                    <input class="form-check-input" type="checkbox" id="gluetunClearApiKey"
+                                        name="gluetun_clear_api_key" value="1">
+                                    <label class="form-check-label small" for="gluetunClearApiKey">
+                                        Clear saved API key
+                                    </label>
+                                </div>
+                                {% endif %}
+                            </div>
+
+                            <button type="submit" class="btn btn-sm btn-neutral">Save VPN settings</button>
+                        </form>
+
+                        <hr class="my-4">
+
+                        <h6 class="mb-2">Connection Status &amp; Manual Reconnect</h6>
+                        <div class="d-flex flex-wrap align-items-center gap-2">
+                            <button type="button" class="btn btn-sm btn-neutral" id="btnCheckVpnIp">Check current IP</button>
+                            <button type="button" class="btn btn-sm btn-caution" id="btnReconnectVpn">Reconnect VPN now</button>
+                            <span id="vpnSpinner" class="spinner-border spinner-border-sm text-secondary d-none" aria-hidden="true"></span>
+                            <span id="vpnStatus" class="small text-muted" role="status" aria-live="polite"></span>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -483,6 +564,78 @@ document.getElementById('bkDeselectAll').addEventListener('click', function() {
             .catch(function (e) {
                 spinner.classList.add('d-none');
                 btnCheck.disabled = false;
+                setStatus('Request failed: ' + e.message, 'error');
+            });
+    });
+})();
+
+// ── Gluetun VPN status & manual reconnect ───────────────────────────────
+(function() {
+    var btnCheck     = document.getElementById('btnCheckVpnIp');
+    var btnReconnect = document.getElementById('btnReconnectVpn');
+    var spinner      = document.getElementById('vpnSpinner');
+    var statusEl     = document.getElementById('vpnStatus');
+    if (!btnCheck || !btnReconnect) return;
+    var csrfMeta     = document.querySelector('meta[name="csrf-token"]');
+    var csrfToken    = csrfMeta ? csrfMeta.content : '';
+
+    function setBusy(busy) {
+        btnCheck.disabled = busy;
+        btnReconnect.disabled = busy;
+        spinner.classList.toggle('d-none', !busy);
+    }
+
+    function setStatus(msg, kind) {
+        statusEl.textContent = msg;
+        statusEl.className = 'small ' + (kind === 'error' ? 'text-danger' : kind === 'ok' ? 'text-success' : 'text-muted');
+    }
+
+    function formatLocation(d) {
+        var parts = [];
+        if (d.city) parts.push(d.city);
+        if (d.country) parts.push(d.country);
+        return parts.length ? ' (' + parts.join(', ') + ')' : '';
+    }
+
+    btnCheck.addEventListener('click', function() {
+        setBusy(true);
+        setStatus('Checking Gluetun IP…', null);
+        fetch('/api/vpn/status')
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                setBusy(false);
+                if (!d.ok || d.error) {
+                    setStatus('Error: ' + (d.error || 'Could not reach Gluetun'), 'error');
+                    return;
+                }
+                var suffix = d.reconnecting ? ' — reconnect in progress' : '';
+                setStatus('Public IP: ' + (d.public_ip || 'unknown') + formatLocation(d) + suffix, 'ok');
+            })
+            .catch(function(e) {
+                setBusy(false);
+                setStatus('Request failed: ' + e.message, 'error');
+            });
+    });
+
+    btnReconnect.addEventListener('click', function() {
+        setBusy(true);
+        setStatus('Reconnecting Gluetun VPN and waiting for new IP…', null);
+        fetch('/api/vpn/reconnect', {
+            method: 'POST',
+            headers: { 'X-CSRFToken': csrfToken }
+        })
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                setBusy(false);
+                if (!d.ok || d.error) {
+                    setStatus('Reconnect failed: ' + (d.error || 'Unknown error'), 'error');
+                    return;
+                }
+                var transition = (d.old_ip || 'unknown') + ' → ' + d.new_ip;
+                setStatus('VPN reconnected: ' + transition + formatLocation(d), 'ok');
+            })
+            .catch(function(e) {
+                setBusy(false);
                 setStatus('Request failed: ' + e.message, 'error');
             });
     });

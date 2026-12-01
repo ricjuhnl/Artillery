@@ -19,7 +19,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "app.py"
 TREE = ast.parse(SOURCE.read_text())
 HELPERS = {
     "STREAM_SLEEP_REQUESTS": 3.0,
-    "STREAM_VIDEO_SLEEP": 5.0,
+    "STREAM_VIDEO_SLEEP": 15.0,
     "STREAM_BROWSER_UA": "test-browser",
     "STREAM_PACING_CONFIG_FILE": "/config/gallery-dl.artillery.conf",
     "os": __import__("os"),
@@ -49,7 +49,7 @@ class DownloadConfigTests(unittest.TestCase):
 
     def test_delay_applies_before_extraction(self):
         hotleak = self.managed["extractor"]["hotleak"]
-        self.assertEqual(hotleak["sleep"], "5.0-15.0")
+        self.assertEqual(hotleak["sleep"], "15.0-45.0")
         # Transfer/fragment retries remain enabled inside yt-dlp.
         self.assertEqual(hotleak["ytdl"]["raw-options"]["fragment_retries"], 20)
 

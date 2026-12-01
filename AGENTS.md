@@ -33,7 +33,7 @@ All task state lives as plain files, not a database:
   - Sentinel files: `lock` (running), `paused` (skip cron; manual runs still allowed), `error` (last run failed), `stopped`, `pid`
   - `run_history.jsonl` (last 100 runs via `_record_run`), optional `archive.sqlite` / `cookies.txt` / `oauth_site.txt`
   - `logs.txt` — rotated to an archived file by `_rotate_logs` on each run
-- **Config**: `$CONFIG_DIR/gallery-dl.conf` (shared by all tasks via `GALLERY_DL_CONFIG` env), plus settings files: `gallery-dl.artillery.conf` (Artillery-managed hotleak pacing config, regenerated — never hand-edit), `task_concurrent_max.txt`, `mediawall_enabled.txt`, `mediawall_scan_cron.txt`, `mediawall.notify`, `.secret_key`, `oauth_cache/<site>.sqlite3`, `one_time_download.{log,pid,stop}`
+- **Config**: `$CONFIG_DIR/gallery-dl.conf` (shared by all tasks via `GALLERY_DL_CONFIG` env), plus settings files: `gallery-dl.artillery.conf` (Artillery-managed hotleak pacing config, regenerated — never hand-edit), `gluetun.json` (Gluetun VPN auto-reconnect settings), `task_concurrent_max.txt`, `mediawall_enabled.txt`, `mediawall_scan_cron.txt`, `mediawall.notify`, `.secret_key`, `oauth_cache/<site>.sqlite3`, `one_time_download.{log,pid,stop}`
 - **Kiosks**: `$CONFIG_DIR/kiosks/<kslug>/settings.json` + `images/`
 - **Media wall cache**: `$CONFIG_DIR/media_wall/` (hashed copies of recent downloads)
 
@@ -102,7 +102,8 @@ Background thread `_media_wall_scan_worker` (started at boot) fires on a cron ex
 - `SECRET_KEY` — else a persistent one is generated at `$CONFIG_DIR/.secret_key`
 - `TASK_CONCURRENT_MAX` (default 5), `TASK_TIMEOUT_SECONDS` (default 0 = none)
 - `MEDIA_WALL_*` — `ENABLED` (1), `SCAN_CRON` (`*/1 * * * *`), `COPY_LIMIT` (100), `CACHE_VIDEOS` (0), `MIN_REFRESH_SECONDS` (300), `SSE` (0), `ITEMS` (45), `LOG_TAIL_LINES` (2000)
-- `ARTILLERY_STREAM_UA` (browser Chrome UA), `ARTILLERY_STREAM_SLEEP` (1 s between stream HTTP requests, 0 = off — also paces Artillery's own resolution page fetches), `ARTILLERY_STREAM_EXTRA_ARGS` (extra shlex-split yt-dlp args for stream downloads), `ARTILLERY_STREAM_VIDEO_SLEEP` (5 s randomized pause before each hotleak video in gallery-dl's embedded yt-dlp, 0 = off)
+- `ARTILLERY_STREAM_UA` (browser Chrome UA), `ARTILLERY_STREAM_SLEEP` (1 s between stream HTTP requests, 0 = off — also paces Artillery's own resolution page fetches), `ARTILLERY_STREAM_EXTRA_ARGS` (extra shlex-split yt-dlp args for stream downloads), `ARTILLERY_STREAM_VIDEO_SLEEP` (15 s randomized 15–45 s pause before each hotleak media download, 0 = off)
+- `GLUETUN_AUTO_RECONNECT` (0/1, default 0), `GLUETUN_URL` (default `http://127.0.0.1:8000`), `GLUETUN_API_KEY` (optional `X-API-Key`), `GLUETUN_RECONNECT_COOLDOWN` (60 s), `GLUETUN_RECONNECT_TIMEOUT` (60 s) — persisted in `$CONFIG_DIR/gluetun.json` and configurable via `/config#tabVpn` + `/api/vpn/{status,reconnect}`
 - `ARTILLERY_LOG_LEVEL`, `ARTILLERY_DEBUG_REQUESTS`, `ARTILLERY_DEBUG_FS`, `ARTILLERY_HANG_DUMP_SECONDS` (faulthandler thread dump)
 - `GALLERYDL_DEFAULT_CONFIG_URL` — bootstrap config source in `entrypoint.sh`
 

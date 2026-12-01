@@ -422,6 +422,8 @@ _task_cond                = threading.Condition(threading.Lock())
 _task_max_concurrent: int = TASK_CONCURRENT_MAX  # overridden from saved file at startup
 _tasks_running: int       = 0   # currently executing gallery-dl processes
 _tasks_queued: int        = 0   # threads waiting for a concurrency slot
+_vpn_reconnecting: bool   = False  # pauses new task starts while draining & rotating VPN IP
+_vpn_reconnect_pending: bool = False
 _TASK_CONCURRENT_MAX_FILE = os.path.join(CONFIG_ROOT, "task_concurrent_max.txt")
 
 # Disable aggressive caching of send_from_directory responses
@@ -479,7 +481,24 @@ STREAM_EXTRA_ARGS = shlex.split(os.environ.get("ARTILLERY_STREAM_EXTRA_ARGS", ""
 STREAM_PACING_CONFIG_FILE = os.path.join(CONFIG_ROOT, "gallery-dl.artillery.conf")
 # Seconds to pause before each hotleak media download, including video
 # extraction (randomized between this and 3x). 0 = no per-media pause.
-STREAM_VIDEO_SLEEP = float(os.environ.get("ARTILLERY_STREAM_VIDEO_SLEEP", "5") or "0")
+STREAM_VIDEO_SLEEP = float(os.environ.get("ARTILLERY_STREAM_VIDEO_SLEEP", "15") or "0")
+
+# Gluetun VPN HTTP control server integration (optional auto-reconnect after
+# Hotleak HTTP 429 once in-flight tasks finish, plus manual reconnect in /config).
+GLUETUN_CONFIG_FILE = os.path.join(CONFIG_ROOT, "gluetun.json")
+GLUETUN_DEFAULT_URL = (os.environ.get("GLUETUN_URL", "http://127.0.0.1:8000") or "").strip() or "http://127.0.0.1:8000"
+GLUETUN_DEFAULT_API_KEY = (os.environ.get("GLUETUN_API_KEY", "") or "").strip()
+GLUETUN_AUTO_RECONNECT_DEFAULT = (os.environ.get("GLUETUN_AUTO_RECONNECT", "0") or "").strip().lower() in ("1", "true", "yes", "on")
+GLUETUN_RECONNECT_COOLDOWN = int(os.environ.get("GLUETUN_RECONNECT_COOLDOWN", "60") or "60")
+GLUETUN_RECONNECT_TIMEOUT = int(os.environ.get("GLUETUN_RECONNECT_TIMEOUT", "60") or "60")
+_GLUETUN_LOCK = threading.Lock()
+_GLUETUN_LAST_RECONNECT: float = 0.0
+_HOTLEAK_429_RE = re.compile(
+    r"Artillery: HTTP 429 on a Hotleak video"
+    r"|HTTP(?:\s+Error|\s+status(?:\s+code)?)?[\s:]+429\b"
+    r"|\b429\s*:\s*Too Many Requests",
+    re.IGNORECASE,
+)
 
 # Media wall notify file for SSE
 MEDIAWALL_NOTIFY_FILE = os.path.join(os.environ.get('CONFIG_DIR', '/config'), 'mediawall.notify')
@@ -922,6 +941,221 @@ def _release_origin_locks(held: List[threading.Lock]) -> None:
             app.logger.debug("Could not release origin lock", exc_info=True)
 
 
+# ---------------------------------------------------------------------
+# Gluetun VPN HTTP control server integration
+# ---------------------------------------------------------------------
+
+def _normalize_gluetun_url(url: str) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Gluetun URL must start with http:// or https:// and include a host.")
+    return cleaned
+
+
+def _load_gluetun_config() -> dict:
+    cfg = {
+        "enabled": GLUETUN_AUTO_RECONNECT_DEFAULT,
+        "url": GLUETUN_DEFAULT_URL,
+        "api_key": GLUETUN_DEFAULT_API_KEY,
+    }
+    raw = read_text(GLUETUN_CONFIG_FILE)
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                if "enabled" in data:
+                    cfg["enabled"] = bool(data["enabled"])
+                if isinstance(data.get("url"), str) and data["url"].strip():
+                    cfg["url"] = data["url"].strip().rstrip("/")
+                if isinstance(data.get("api_key"), str):
+                    cfg["api_key"] = data["api_key"].strip()
+        except Exception:
+            app.logger.debug("Could not parse %s; using defaults", GLUETUN_CONFIG_FILE)
+    return cfg
+
+
+def _save_gluetun_config(enabled: bool, url: str, api_key: str) -> dict:
+    cfg = {
+        "enabled": bool(enabled),
+        "url": _normalize_gluetun_url(url),
+        "api_key": (api_key or "").strip(),
+    }
+    write_text(GLUETUN_CONFIG_FILE, json.dumps(cfg, indent=2) + "\n")
+    try:
+        os.chmod(GLUETUN_CONFIG_FILE, 0o600)
+    except OSError:
+        pass
+    return cfg
+
+
+def _gluetun_request(
+    base_url: str,
+    method: str,
+    path: str,
+    api_key: str = "",
+    payload: Optional[dict] = None,
+    timeout: int = 10,
+) -> dict:
+    url = f"{_normalize_gluetun_url(base_url)}{path}"
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8", errors="replace").strip()
+    if not body:
+        return {}
+    parsed = json.loads(body)
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _gluetun_public_ip(cfg: Optional[dict] = None) -> dict:
+    cfg = cfg or _load_gluetun_config()
+    return _gluetun_request(cfg["url"], "GET", "/v1/publicip/ip", api_key=cfg.get("api_key", ""))
+
+
+def _gluetun_reconnect(
+    reason: str = "manual",
+    wait_timeout: Optional[int] = None,
+    force: bool = False,
+) -> dict:
+    """Stop and restart Gluetun's VPN tunnel via its HTTP control server and wait for a public IP."""
+    global _GLUETUN_LAST_RECONNECT
+    timeout_s = GLUETUN_RECONNECT_TIMEOUT if wait_timeout is None else max(5, int(wait_timeout))
+    with _GLUETUN_LOCK:
+        now_m = time.monotonic()
+        if (
+            not force
+            and GLUETUN_RECONNECT_COOLDOWN > 0
+            and _GLUETUN_LAST_RECONNECT > 0
+            and (now_m - _GLUETUN_LAST_RECONNECT) < GLUETUN_RECONNECT_COOLDOWN
+        ):
+            return {"ok": True, "skipped": True, "reason": "cooldown"}
+
+        cfg = _load_gluetun_config()
+        base_url = cfg["url"]
+        api_key = cfg.get("api_key", "")
+        old_ip = ""
+        try:
+            old_ip = str(_gluetun_public_ip(cfg).get("public_ip") or "").strip()
+        except Exception:
+            pass
+
+        try:
+            _gluetun_request(base_url, "PUT", "/v1/vpn/status", api_key=api_key, payload={"status": "stopped"})
+            time.sleep(2)
+            _gluetun_request(base_url, "PUT", "/v1/vpn/status", api_key=api_key, payload={"status": "running"})
+        except Exception as exc:
+            return {"ok": False, "old_ip": old_ip, "error": str(exc)}
+
+        started_at = time.monotonic()
+        deadline = started_at + timeout_s
+        last_info: dict = {}
+        new_ip = ""
+        while time.monotonic() < deadline:
+            time.sleep(2)
+            try:
+                info = _gluetun_public_ip(cfg)
+            except Exception:
+                continue
+            ip_val = str(info.get("public_ip") or "").strip()
+            if not ip_val:
+                continue
+            last_info = info
+            # Give Gluetun a brief grace window to clear a stale cached IP right after restart.
+            if old_ip and ip_val == old_ip and (time.monotonic() - started_at) < min(6, timeout_s / 2):
+                continue
+            new_ip = ip_val
+            break
+
+        if not new_ip:
+            return {
+                "ok": False,
+                "old_ip": old_ip,
+                "error": f"Timed out after {timeout_s}s waiting for Gluetun to report a public IP.",
+            }
+
+        _GLUETUN_LAST_RECONNECT = time.monotonic()
+        return {
+            "ok": True,
+            "reason": reason,
+            "old_ip": old_ip,
+            "new_ip": new_ip,
+            "changed": bool(old_ip and new_ip != old_ip) or not old_ip,
+            "country": str(last_info.get("country") or ""),
+            "city": str(last_info.get("city") or ""),
+        }
+
+
+def _run_hit_hotleak_429(logs_path: str, offset: int = 0) -> bool:
+    try:
+        with open(logs_path, "rb") as fp:
+            if offset > 0:
+                fp.seek(offset)
+            chunk = fp.read().decode("utf-8", errors="replace")
+        return bool(_HOTLEAK_429_RE.search(chunk))
+    except Exception:
+        return False
+
+
+def _gluetun_reconnect_after_drain(reason: str, log_path: Optional[str] = None) -> None:
+    global _vpn_reconnecting, _vpn_reconnect_pending
+    try:
+        with _task_cond:
+            while _tasks_running > 0:
+                _task_cond.wait(timeout=5.0)
+        res = _gluetun_reconnect(reason=reason, force=False)
+        if res.get("skipped"):
+            msg = "Artillery: skipped Gluetun VPN reconnect (cooldown active)."
+            app.logger.info(msg)
+        elif res.get("ok"):
+            loc = ", ".join(p for p in (res.get("city"), res.get("country")) if p)
+            loc_suffix = f" [{loc}]" if loc else ""
+            msg = (
+                f"Artillery: Gluetun VPN reconnected after {reason} "
+                f"({res.get('old_ip') or 'unknown'} -> {res.get('new_ip')}{loc_suffix})."
+            )
+            app.logger.info(msg)
+        else:
+            msg = f"Artillery: Gluetun VPN reconnect failed after {reason}: {res.get('error')}"
+            app.logger.warning(msg)
+        if log_path and os.path.exists(log_path):
+            try:
+                with open(log_path, "a", encoding="utf-8") as logf:
+                    logf.write(f"\n{msg}\n")
+            except Exception:
+                app.logger.debug("Could not append VPN reconnect message to %s", log_path)
+    except Exception:
+        app.logger.warning("Unexpected error in Gluetun reconnect worker", exc_info=True)
+    finally:
+        with _task_cond:
+            _vpn_reconnecting = False
+            _vpn_reconnect_pending = False
+            _task_cond.notify_all()
+
+
+def _schedule_gluetun_reconnect(reason: str, log_path: Optional[str] = None) -> bool:
+    global _vpn_reconnecting, _vpn_reconnect_pending
+    if not _load_gluetun_config().get("enabled"):
+        return False
+    with _task_cond:
+        if _vpn_reconnect_pending:
+            return False
+        _vpn_reconnect_pending = True
+        _vpn_reconnecting = True
+    threading.Thread(
+        target=_gluetun_reconnect_after_drain,
+        args=(reason, log_path),
+        daemon=True,
+    ).start()
+    return True
+
+
 
 def _is_process_running(pid: int) -> bool:
     try:
@@ -1045,16 +1279,31 @@ def _acquire_task_slot() -> None:
     global _tasks_queued, _tasks_running
     with _task_cond:
         _tasks_queued += 1
-        while _tasks_running >= _task_max_concurrent:
+        while _tasks_running >= _task_max_concurrent or _vpn_reconnecting:
             _task_cond.wait()
         _tasks_queued -= 1
         _tasks_running += 1
 
-def _release_task_slot() -> None:
-    global _tasks_running
+def _release_task_slot(
+    reconnect_vpn_reason: Optional[str] = None,
+    reconnect_log_path: Optional[str] = None,
+) -> None:
+    global _tasks_running, _vpn_reconnecting, _vpn_reconnect_pending
+    want_reconnect = bool(reconnect_vpn_reason) and _load_gluetun_config().get("enabled")
+    start_reconnect = False
     with _task_cond:
         _tasks_running -= 1
-        _task_cond.notify()
+        if want_reconnect and not _vpn_reconnect_pending:
+            _vpn_reconnect_pending = True
+            _vpn_reconnecting = True
+            start_reconnect = True
+        _task_cond.notify_all()
+    if start_reconnect:
+        threading.Thread(
+            target=_gluetun_reconnect_after_drain,
+            args=(reconnect_vpn_reason, reconnect_log_path),
+            daemon=True,
+        ).start()
 
 def _set_task_max_concurrent(n: int) -> None:
     global _task_max_concurrent
@@ -1991,7 +2240,22 @@ def config_page():
                 flash("Task concurrency limit updated.", "success")
             except (ValueError, TypeError):
                 flash("Invalid value for concurrent task limit.", "error")
+        elif action == "gluetun_settings":
+            existing_vpn = _load_gluetun_config()
+            enabled = request.form.get("gluetun_enabled") == "1"
+            url_val = (request.form.get("gluetun_url", "") or "").strip() or GLUETUN_DEFAULT_URL
+            new_key = (request.form.get("gluetun_api_key", "") or "").strip()
+            clear_key = request.form.get("gluetun_clear_api_key") == "1"
+            api_key_val = "" if clear_key else (new_key or existing_vpn.get("api_key", ""))
+            try:
+                _save_gluetun_config(enabled, url_val, api_key_val)
+                flash("Gluetun VPN settings saved.", "success")
+            except ValueError as exc:
+                flash(str(exc), "error")
+            except Exception as exc:
+                flash(f"Failed to save Gluetun VPN settings: {exc}", "error")
 
+    gluetun_cfg = _load_gluetun_config()
     return render_template(
         "config.html",
         config_text=config_text,
@@ -1999,12 +2263,39 @@ def config_page():
         media_wall_enabled=MEDIA_WALL_ENABLED,
         media_wall_scan_cron=scan_cron,
         task_concurrent_max=_task_max_concurrent,
+        gluetun_enabled=gluetun_cfg["enabled"],
+        gluetun_url=gluetun_cfg["url"],
+        gluetun_has_api_key=bool(gluetun_cfg.get("api_key")),
         tasks=load_tasks(),
         gdl_version=_get_tool_version("gallery-dl"),
         ytdlp_version=_get_tool_version("yt-dlp"),
         config_error_line=config_error_line,
         config_error_col=config_error_col,
     )
+
+
+@app.route("/api/vpn/status")
+def api_vpn_status():
+    try:
+        info = _gluetun_public_ip()
+        return jsonify({
+            "ok": True,
+            "public_ip": str(info.get("public_ip") or ""),
+            "country": str(info.get("country") or ""),
+            "city": str(info.get("city") or ""),
+            "organization": str(info.get("organization") or ""),
+            "reconnecting": _vpn_reconnecting,
+        })
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "reconnecting": _vpn_reconnecting})
+
+
+@app.route("/api/vpn/reconnect", methods=["POST"])
+def api_vpn_reconnect():
+    if _GLUETUN_LOCK.locked():
+        return jsonify({"ok": False, "error": "A VPN reconnect is already in progress."}), 409
+    res = _gluetun_reconnect(reason="manual", force=True)
+    return jsonify(res), (200 if res.get("ok") else 502)
 
 # ---------------------------------------------------------------------
 # Config update checker
@@ -2528,9 +2819,13 @@ def run_one_time_download(url: str):
         _ensure_stream_pacing_config()
         _append_stream_pacing_config(cmd_parts)
 
-    origin_locks = _acquire_origin_locks(_url_origins(url))
+    url_origins = _url_origins(url)
+    has_hotleak = any(_is_rate_limited_origin(o) for o in url_origins)
+    origin_locks = _acquire_origin_locks(url_origins)
 
     now = dt.datetime.now().isoformat()
+    run_log_offset = os.path.getsize(ONE_TIME_LOG_FILE) if os.path.exists(ONE_TIME_LOG_FILE) else 0
+    was_stopped = False
     try:
         with open(ONE_TIME_LOG_FILE, "a", encoding="utf-8") as logf:
             logf.write(f"\n\n==== One-time download started at {now} ====\n")
@@ -2555,6 +2850,7 @@ def run_one_time_download(url: str):
 
             while proc.poll() is None:
                 if os.path.exists(ONE_TIME_STOP_FILE):
+                    was_stopped = True
                     try:
                         proc.terminate()
                         logf.write("\nStop requested. Terminating one-time download...\n")
@@ -2575,6 +2871,8 @@ def run_one_time_download(url: str):
             logf.write(f"\nERROR while running one-time download: {exc}\n")
     finally:
         _release_origin_locks(origin_locks)
+        if has_hotleak and not was_stopped and _run_hit_hotleak_429(ONE_TIME_LOG_FILE, run_log_offset):
+            _schedule_gluetun_reconnect("Hotleak HTTP 429", log_path=ONE_TIME_LOG_FILE)
         try:
             if os.path.exists(ONE_TIME_PID_FILE):
                 os.remove(ONE_TIME_PID_FILE)
@@ -2708,6 +3006,9 @@ def run_task_background(task_folder: str):
                 n_stream_failed += 1
                 skip_run = True
 
+    url_origins = _url_origins(read_text(urls_file))
+    has_hotleak = any(_is_rate_limited_origin(o) for o in url_origins)
+
     if skip_run:
         with open(logs_path, "a", encoding="utf-8") as logf:
             logf.write(f"\n\n==== Run at {now} ====\n")
@@ -2715,7 +3016,10 @@ def run_task_background(task_folder: str):
                        "resolved, likely rate-limited). Will retry next run.\n")
         if os.path.exists(lock_path):
             os.remove(lock_path)
-        _release_task_slot()
+        _release_task_slot(
+            reconnect_vpn_reason="Hotleak rate limit" if (has_hotleak and n_stream_failed) else None,
+            reconnect_log_path=logs_path,
+        )
         return
 
     env = os.environ.copy()
@@ -2724,7 +3028,9 @@ def run_task_background(task_folder: str):
 
     # Serialize runs that target the same rate-limited site so concurrent
     # tasks don't double the request rate (see _acquire_origin_locks).
-    origin_locks = _acquire_origin_locks(_url_origins(read_text(urls_file)))
+    origin_locks = _acquire_origin_locks(url_origins)
+    run_log_offset = os.path.getsize(logs_path) if os.path.exists(logs_path) else 0
+    was_stopped = False
 
     try:
         with open(logs_path, "a", encoding="utf-8") as logf:
@@ -2806,7 +3112,12 @@ def run_task_background(task_folder: str):
         _record_run(task_folder, success=False, duration=0, stopped=False)
     finally:
         _release_origin_locks(origin_locks)
-        _release_task_slot()
+        reconnect_reason = (
+            "Hotleak HTTP 429"
+            if (has_hotleak and not was_stopped and _run_hit_hotleak_429(logs_path, run_log_offset))
+            else None
+        )
+        _release_task_slot(reconnect_vpn_reason=reconnect_reason, reconnect_log_path=logs_path)
         for p in (lock_path, pid_path) + ((resolved_urls_file,) if resolved_urls_file else ()):
             try:
                 if os.path.exists(p):
